@@ -1030,13 +1030,14 @@ do_setup() {
     case "$ans" in y|Y|yes|YES) ;; *) info "已取消"; return 0 ;; esac
 
     # 捕获原 qdisc；set -u 下不让管道/命令替换的失败影响变量赋值
-    old_root="$( { tc qdisc show dev "$nic" 2>/dev/null || true; } | awk '/root/ {print $2; exit}' )"
+    old_root="$( { tc qdisc show dev "$nic" 2>/dev/null || true; } | awk '/root/ {print $2; exit}' )" || old_root=""
     old_root="${old_root:-}"
 
     # 备份原有 qdisc 策略（BBR 常用的 htb + class），取消限速时原样还原
-    if [ -n "$old_root" ]; then
+    # 用 ${old_root-} 防御式展开：即使变量在个别 bash 版本下未被 local 正确初始化也不会 unbound
+    if [ -n "${old_root-}" ]; then
         save_orig_qdisc "$nic"
-        info "已备份原有 qdisc 策略（$old_root），取消限速时会原样恢复"
+        info "已备份原有 qdisc 策略（${old_root-}），取消限速时会原样恢复"
     fi
 
     apply_rules "$nic" "$rate" "$scope" "$ports" "$ipv6" "$mode" || die "限速应用失败"
@@ -1044,7 +1045,7 @@ do_setup() {
     local saved_mode="${EFFECTIVE_UPLINK:-$mode}"
     [ "$saved_mode" != "$mode" ] &&
         warn "配置已按实际生效的模式记录为：$saved_mode"
-    cfg_save "$nic" "$rate" "$scope" "$spec" "$ipv6" "1" "$old_root" "$saved_mode"
+    cfg_save "$nic" "$rate" "$scope" "$spec" "$ipv6" "1" "${old_root-}" "$saved_mode"
     install_service
     systemctl start "$UNIT_NAME" >/dev/null 2>&1 ||
         warn "systemd 服务启动异常，但规则已生效（可稍后手动排查）"
