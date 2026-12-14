@@ -3,25 +3,43 @@
 Linux 内核级（tc / HTB）端口限速工具，中文交互菜单，专为 S-UI 等代理面板服务器设计。
 限速规则完全由内核调度，不依赖面板版本，改完立即生效，重启后自动恢复。
 
-## 一键安装
+## 一键安装（记住这一条就够了）
 
-在服务器上直接执行（需 root）：
+在服务器上以 root 执行：
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/tools-lfre/xiansu/main/xiansu-install.sh)
+bash <(curl -fsSL https://cdn.jsdelivr.net/gh/tools-lfre/xiansu@main/xiansu-install.sh)
 ```
 
 装完在终端输入 `xiansu` 即可进入中文菜单。
 
+> **为什么用这条**：主脚本优先从 GitHub tarball（源站直出、无 CDN 缓存）下载，并用仓库自带的 `SHA256SUMS` 校验哈希。
+> raw / jsDelivr 的 `@main` 曾因 CDN 缓存导致装到旧版，安装脚本已加缓存破坏参数与三级下载兜底，避免再踩坑。
+>
 > 安装脚本会自动完成：检查依赖 → 下载主脚本 → 校验内容 → 安装到 `/usr/local/bin/xiansu`
-> → 必要时把 `/usr/local/bin` 写入 PATH → 部署开机自恢复服务 → 直接进入菜单。
+> → 必要时把 `/usr/local/bin` 写入 PATH → 直接进入菜单。开机自恢复服务在首次设置限速时自动安装。
+
+### 更新 / 重装
+
+升级到最新版或重装，只需**再执行一次上面那条一键命令**。脚本会先备份旧版到
+`/usr/local/bin/xiansu.bak.时间戳`，配置目录 `/etc/xiansu` 不受影响。
+
+若你只想要主脚本（不走向导）：
+
+```bash
+cd /tmp && rm -rf xiansu-main xiansu.tar.gz && \
+curl -fsSL https://codeload.github.com/tools-lfre/xiansu/tar.gz/refs/heads/main -o xiansu.tar.gz && \
+tar -xzf xiansu.tar.gz && \
+install -m 755 xiansu-main/xiansu /usr/local/bin/xiansu && \
+hash -r && echo "已更新: $(wc -l < /usr/local/bin/xiansu) 行"
+```
 
 ## 卸载
 
 ```bash
 xiansu clear                      # 先取消限速并恢复原有网络策略
-xiansu uninstall-service          # 移除开机自恢复服务
-rm -f /usr/local/bin/xiansu       # 删除主脚本
+systemctl disable --now xiansu-limit.service 2>/dev/null  # 关闭开机自恢复
+rm -f /usr/local/bin/xiansu /etc/systemd/system/xiansu-limit.service
 rm -rf /etc/xiansu                # 删除配置与备份
 ```
 
@@ -36,7 +54,7 @@ rm -rf /etc/xiansu                # 删除配置与备份
 | `xiansu dry-run` | 预览规则但不实际生效 |
 | `xiansu apply` | 按已保存配置静默应用（systemd 开机调用） |
 | `xiansu clear` | 取消限速并恢复原有 qdisc 策略 |
-| `xiansu install-service` | 仅安装开机自恢复服务 |
+| `xiansu version` | 显示版本号 |
 
 ## 功能特性
 
@@ -115,7 +133,7 @@ HTB 的 `prio` 数值越小越优先调度；`rate` 是保底速率，`ceil` 是
 |------|------|
 | `/usr/local/bin/xiansu` | 主脚本 |
 | `/etc/xiansu/config` | 当前配置 |
-| `/etc/xiansu/log` | 运行日志 |
+| `/var/log/xiansu.log` | 运行日志 |
 | `/etc/xiansu/backup/` | 原有 qdisc 策略备份 |
 | `/etc/systemd/system/xiansu-limit.service` | 开机自恢复服务 |
 
