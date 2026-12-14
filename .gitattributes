@@ -1,0 +1,4 @@
+# 保持脚本为 LF 换行，避免在 Linux 上执行时出现 "bad interpreter" 错误
+*.sh text eol=lf
+xiansu text eol=lf
+*.md text eol=lf
