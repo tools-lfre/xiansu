@@ -63,9 +63,12 @@ if [ ! -t 1 ]; then RED=""; GRN=""; YEL=""; BLU=""; CYN=""; BLD=""; RST=""; fi
 
 #---------------------------------------------------------------- 基础输出 --
 ts() { date '+%F %T'; }
-# 日志写入失败（如 /var/log 不可写）时静默忽略，绝不干扰主流程输出
+# 日志写入失败（如 /var/log 不可写）时静默忽略，绝不干扰主流程输出。
+# 关键：整条重定向必须放进子 shell —— ( cmd >file ) 2>/dev/null。
+# 若直接写 { cmd; } >file 2>/dev/null，shell 自身打开文件失败时
+# 错误信息会绕过 2>/dev/null 漏到 stderr（Git Bash / 精简系统上实测可见）。
 log() {
-    printf '[%s] %s\n' "$(ts)" "$*" >>"$LOG_FILE" 2>/dev/null || true
+    ( printf '[%s] %s\n' "$(ts)" "$*" >>"$LOG_FILE" ) 2>/dev/null || true
     return 0
 }
 info() { printf '%s[信息]%s %s\n' "$BLU" "$RST" "$*"; log "INFO  $*"; }
