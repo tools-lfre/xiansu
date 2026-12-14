@@ -2,8 +2,8 @@
 #
 # xiansu 一键安装脚本
 #
-#   用法：
-#     bash <(curl -Ls https://raw.githubusercontent.com/tools-lfre/xiansu/main/xiansu-install.sh)
+#   用法（推荐，绕过 CDN 缓存）：
+#     bash <(curl -fsSL https://cdn.jsdelivr.net/gh/tools-lfre/xiansu@main/xiansu-install.sh)
 #
 #   安装内容：
 #     /usr/local/bin/xiansu        主脚本（限速管理菜单）
@@ -23,9 +23,12 @@ PLAIN='\033[0m'
 XIANSU_REPO="${XIANSU_REPO:-tools-lfre/xiansu}"
 RAW_BASE="https://raw.githubusercontent.com/${XIANSU_REPO}/main"
 TARGET="/usr/local/bin/xiansu"
-SOURCE_URL="${RAW_BASE}/xiansu"
+# 缓存破坏参数：raw / jsDelivr 的 @main 会被 CDN 缓存旧内容，加随机参数强制回源
+CACHE_BUST="$(date +%s)${RANDOM}"
+SOURCE_URL="${RAW_BASE}/xiansu?cb=${CACHE_BUST}"
 TARBALL_URL="https://codeload.github.com/${XIANSU_REPO}/tar.gz/refs/heads/main"
-CDN_URL="https://cdn.jsdelivr.net/gh/${XIANSU_REPO}@main/xiansu"
+CDN_URL="https://cdn.jsdelivr.net/gh/${XIANSU_REPO}@main/xiansu?cb=${CACHE_BUST}"
+SUMS_URL="${RAW_BASE}/SHA256SUMS?cb=${CACHE_BUST}"
 
 info()  { printf '%s[信息]%s %s\n' "$CYAN"  "$PLAIN" "$*"; }
 ok()    { printf '%s[成功]%s %s\n' "$GREEN" "$PLAIN" "$*"; }
@@ -82,10 +85,11 @@ check_deps() {
 }
 
 # ---------------------------------------------------------------- 下载脚本 --
-# 下载源优先级：
-#   1) raw.githubusercontent.com  单文件直链，最快
-#   2) codeload.github.com  仓库 tarball  （raw 被墙/不可达时自动降级）
-#   3) jsDelivr CDN          第三方镜像    （前两者都失败时兜底）
+# 下载源优先级（关键：必须优先无 CDN 缓存的源，否则会装到旧版）：
+#   1) codeload.github.com  tarball —— 源站直出，无 CDN 缓存，始终最新（首选）
+#   2) raw.githubusercontent.com  单文件直链（带缓存破坏参数）
+#   3) jsDelivr CDN  第三方镜像（带缓存破坏参数，兜底）
+# 历史教训：raw / jsDelivr 的 @main 曾缓存旧脚本，导致反复安装到旧版。
 
 # 校验下载内容：必须是 bash 脚本且包含预期函数
 validate_script() {
@@ -95,6 +99,27 @@ validate_script() {
     fi
     head -n1 "$f" | grep -q "bash" || return 1
     grep -q "show_status()" "$f" || return 1
+    return 0
+}
+
+# 若服务器上有 sha256sum，则用它校验主脚本哈希（防止缓存旧版蒙混过关）。
+# 取仓库自带 SHA256SUMS；拿不到则跳过校验（不阻断安装）。
+verify_checksum() {
+    local f="$1" sums want
+    command -v sha256sum >/dev/null 2>&1 || return 0
+    sums="$(mktemp /tmp/xiansu-sums.XXXXXX)"
+    if download_to "$SUMS_URL" "$sums" && grep -q '\*xiansu$' "$sums"; then
+        want="$(awk '$2=="*xiansu"{print $1}' "$sums" | head -n1)"
+        if [ -n "$want" ]; then
+            local got
+            got="$(sha256sum "$f" | awk '{print $1}')"
+            if [ "$got" != "$want" ]; then
+                rm -f "$sums"
+                return 1
+            fi
+        fi
+    fi
+    rm -f "$sums"
     return 0
 }
 
@@ -151,36 +176,35 @@ fetch_script() {
 
     info "正在下载 xiansu 主脚本 ..."
 
-    # --- 方式 1：raw 直链 ---
-    info "[1/3] 尝试 raw 直链 ..."
-    if fetch_raw "$SOURCE_URL" "$tmp"; then
+    # --- 方式 1：仓库 tarball（无 CDN 缓存，首选）---
+    info "[1/3] 尝试仓库 tarball（源站直出，最新）..."
+    if fetch_tarball "$tmp" && verify_checksum "$tmp"; then
         MAIN_TMP="$tmp"
-        ok "下载完成（$(wc -c <"$tmp" | tr -d ' ') 字节，来源：raw 直链）"
+        ok "下载完成（$(wc -c <"$tmp" | tr -d ' ') 字节，来源：仓库 tarball，已校验）"
         return 0
     fi
     rm -f "$tmp"
 
-    # --- 方式 2：仓库 tarball ---
-    info "[2/3] raw 不可达，尝试仓库 tarball ..."
-    if fetch_tarball "$tmp"; then
+    # --- 方式 2：raw 直链（带缓存破坏参数）---
+    info "[2/3] tarball 不可用，尝试 raw 直链 ..."
+    if fetch_raw "$SOURCE_URL" "$tmp" && verify_checksum "$tmp"; then
         MAIN_TMP="$tmp"
-        ok "下载完成（$(wc -c <"$tmp" | tr -d ' ') 字节，来源：仓库 tarball）"
+        ok "下载完成（$(wc -c <"$tmp" | tr -d ' ') 字节，来源：raw 直链，已校验）"
         return 0
     fi
     rm -f "$tmp"
 
-    # --- 方式 3：jsDelivr CDN ---
+    # --- 方式 3：jsDelivr CDN（带缓存破坏参数，兜底）---
     info "[3/3] 尝试 jsDelivr CDN ..."
-    if fetch_raw "$CDN_URL" "$tmp"; then
+    if fetch_raw "$CDN_URL" "$tmp" && verify_checksum "$tmp"; then
         MAIN_TMP="$tmp"
-        ok "下载完成（$(wc -c <"$tmp" | tr -d ' ') 字节，来源：jsDelivr CDN）"
+        ok "下载完成（$(wc -c <"$tmp" | tr -d ' ') 字节，来源：jsDelivr CDN，已校验）"
         return 0
     fi
     rm -f "$tmp"
 
-    fail "全部下载源均失败。请检查服务器网络，或手动下载后安装：
-    wget https://raw.githubusercontent.com/${XIANSU_REPO}/main/xiansu -O /usr/local/bin/xiansu
-    chmod +x /usr/local/bin/xiansu"
+    fail "全部下载源均失败或校验不通过。请检查服务器网络后重试：
+    bash <(curl -fsSL \"https://cdn.jsdelivr.net/gh/${XIANSU_REPO}@main/xiansu-install.sh\")"
 }
 
 # ---------------------------------------------------------------- 安装部署 --
@@ -224,19 +248,6 @@ setup_path() {
     fi
 }
 
-setup_service() {
-    if ! command -v systemctl >/dev/null 2>&1; then
-        warn "未检测到 systemd，跳过开机自恢复配置"
-        return 0
-    fi
-    info "正在配置开机自恢复服务 ..."
-    if "$TARGET" install-service >/dev/null 2>&1; then
-        ok "已安装 xiansu-limit.service（限速配置后会自动启用）"
-    else
-        warn "服务安装失败，不影响手动使用；可在菜单 [4] 中重新开启"
-    fi
-}
-
 show_next_steps() {
     cat <<EOF
 
@@ -275,7 +286,6 @@ main() {
     fetch_script
     install_script
     setup_path
-    setup_service
 
     show_next_steps
 
