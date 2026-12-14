@@ -2,8 +2,8 @@
 #
 # xiansu 一键安装脚本
 #
-#   用法（推荐，绕过 CDN 缓存）：
-#     bash <(curl -fsSL https://cdn.jsdelivr.net/gh/tools-lfre/xiansu@main/xiansu-install.sh)
+#   用法（推荐：codeload 源站直出，无 CDN 缓存）：
+#     bash <(curl -fsSL https://codeload.github.com/tools-lfre/xiansu/tar.gz/refs/heads/main | tar -xzO --wildcards '*/xiansu-install.sh')
 #
 #   安装内容：
 #     /usr/local/bin/xiansu        主脚本（限速管理菜单）
@@ -204,7 +204,7 @@ fetch_script() {
     rm -f "$tmp"
 
     fail "全部下载源均失败或校验不通过。请检查服务器网络后重试：
-    bash <(curl -fsSL \"https://cdn.jsdelivr.net/gh/${XIANSU_REPO}@main/xiansu-install.sh\")"
+    bash <(curl -fsSL \"https://codeload.github.com/${XIANSU_REPO}/tar.gz/refs/heads/main\" | tar -xzO --wildcards '*/xiansu-install.sh')"
 }
 
 # ---------------------------------------------------------------- 安装部署 --
