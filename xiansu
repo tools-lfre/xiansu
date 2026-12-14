@@ -63,14 +63,7 @@ if [ ! -t 1 ]; then RED=""; GRN=""; YEL=""; BLU=""; CYN=""; BLD=""; RST=""; fi
 
 #---------------------------------------------------------------- 基础输出 --
 ts() { date '+%F %T'; }
-# 日志写入失败（如 /var/log 不可写）时静默忽略，绝不干扰主流程输出。
-# 关键：整条重定向必须放进子 shell —— ( cmd >file ) 2>/dev/null。
-# 若直接写 { cmd; } >file 2>/dev/null，shell 自身打开文件失败时
-# 错误信息会绕过 2>/dev/null 漏到 stderr（Git Bash / 精简系统上实测可见）。
-log() {
-    ( printf '[%s] %s\n' "$(ts)" "$*" >>"$LOG_FILE" ) 2>/dev/null || true
-    return 0
-}
+log() { printf '[%s] %s\n' "$(ts)" "$*" >>"$LOG_FILE" 2>/dev/null || true; }
 info() { printf '%s[信息]%s %s\n' "$BLU" "$RST" "$*"; log "INFO  $*"; }
 ok()   { printf '%s[成功]%s %s\n' "$GRN" "$RST" "$*"; log "OK    $*"; }
 warn() { printf '%s[警告]%s %s\n' "$YEL" "$RST" "$*"; log "WARN  $*"; }
@@ -805,26 +798,6 @@ EOF
 disable_service() { systemctl disable "$UNIT_NAME" >/dev/null 2>&1 || true; }
 service_enabled() { systemctl is-enabled "$UNIT_NAME" 2>/dev/null || echo unknown; }
 
-#------------------------------------------------- systemd 服务子命令 --
-# 供一键安装脚本调用：仅部署服务单元文件，不改变当前限速状态。
-cmd_install_service() {
-    install_service
-    if systemctl is-enabled "$UNIT_NAME" >/dev/null 2>&1; then
-        ok "开机自恢复服务已就绪：$UNIT_NAME（enabled）"
-    else
-        warn "服务单元已写入但未能 enable，请手动执行：systemctl enable $UNIT_NAME"
-    fi
-    printf ' 说明：服务会在下次开机时按已保存的配置恢复限速；\n'
-    printf '       若尚未配置限速，请先运行 xiansu 完成一次设置。\n'
-}
-
-cmd_uninstall_service() {
-    disable_service
-    rm -f "$UNIT_FILE"
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    ok "开机自恢复服务已移除"
-}
-
 #------------------------------------------------------------ 状态展示 --
 #------------------------------------------------------------ 内核状态摘要 --
 # tc 的原始输出里含有超长行（例如 qdisc fq ... horizon_drop 一行能到 200+ 字符），
@@ -1251,8 +1224,6 @@ usage() {
   xiansu status       查看当前限速状态
   xiansu test         环境自检 + 列出将要下发的规则（只读，不改网卡）
   xiansu raw          查看内核里完整的 tc 原始输出（排障用）
-  xiansu install-service    仅安装开机自恢复服务（不改动当前限速状态）
-  xiansu uninstall-service  移除开机自恢复服务
   xiansu dry-run      预览将要下发的 tc 规则（不实际生效）
   xiansu version      显示版本
 
@@ -1275,8 +1246,6 @@ main() {
         test)    cmd_test ;;
         raw)     cmd_raw ;;
         dry-run) cmd_dry_run ;;
-        install-service)   cmd_install_service ;;
-        uninstall-service) cmd_uninstall_service ;;
         version) echo "xiansu $VERSION" ;;
         -h|--help|help) usage ;;
         *) usage; exit 1 ;;
