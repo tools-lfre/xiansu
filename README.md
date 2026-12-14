@@ -8,13 +8,20 @@ Linux 内核级（tc / HTB）端口限速工具，中文交互菜单，专为 S-
 在服务器上以 root 执行：
 
 ```bash
-bash <(curl -fsSL https://cdn.jsdelivr.net/gh/tools-lfre/xiansu@main/xiansu-install.sh)
+bash <(curl -fsSL https://codeload.github.com/tools-lfre/xiansu/tar.gz/refs/heads/main | tar -xzO --wildcards '*/xiansu-install.sh')
 ```
 
-装完在终端输入 `xiansu` 即可进入中文菜单。
+装完在终端输入 `xiansu` 即可进入中文菜单。仓库是**公开的**，整条链路完全匿名，无需 token。
 
-> **为什么用这条**：主脚本优先从 GitHub tarball（源站直出、无 CDN 缓存）下载，并用仓库自带的 `SHA256SUMS` 校验哈希。
-> raw / jsDelivr 的 `@main` 曾因 CDN 缓存导致装到旧版，安装脚本已加缓存破坏参数与三级下载兜底，避免再踩坑。
+> **为什么用这条（重要）**：入口直接从 GitHub `codeload` 源站拉取 tarball 并执行其中的安装脚本——**源站直出、没有 CDN 缓存**。
+> 之前用的 `jsdelivr@main` / `raw@main` 曾把脚本缓存成旧版，导致反复装到旧脚本；tarball 入口从根上避免了这个问题。
+> 安装脚本内部同样优先用 tarball 下载主脚本，并用仓库自带的 `SHA256SUMS` 校验哈希，三级下载兜底。
+>
+> 若服务器 `tar` 不支持 `--wildcards`（极少见），用这条等价命令：
+> ```bash
+> curl -fsSL https://codeload.github.com/tools-lfre/xiansu/tar.gz/refs/heads/main -o /tmp/x.tar.gz && \
+> tar -xzOf /tmp/x.tar.gz xiansu-main/xiansu-install.sh | bash
+> ```
 >
 > 安装脚本会自动完成：检查依赖 → 下载主脚本 → 校验内容 → 安装到 `/usr/local/bin/xiansu`
 > → 必要时把 `/usr/local/bin` 写入 PATH → 直接进入菜单。开机自恢复服务在首次设置限速时自动安装。
