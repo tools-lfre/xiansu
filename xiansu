@@ -63,7 +63,11 @@ if [ ! -t 1 ]; then RED=""; GRN=""; YEL=""; BLU=""; CYN=""; BLD=""; RST=""; fi
 
 #---------------------------------------------------------------- 基础输出 --
 ts() { date '+%F %T'; }
-log() { printf '[%s] %s\n' "$(ts)" "$*" >>"$LOG_FILE" 2>/dev/null || true; }
+# 日志写入失败（如 /var/log 不可写）时静默忽略，绝不干扰主流程输出
+log() {
+    printf '[%s] %s\n' "$(ts)" "$*" >>"$LOG_FILE" 2>/dev/null || true
+    return 0
+}
 info() { printf '%s[信息]%s %s\n' "$BLU" "$RST" "$*"; log "INFO  $*"; }
 ok()   { printf '%s[成功]%s %s\n' "$GRN" "$RST" "$*"; log "OK    $*"; }
 warn() { printf '%s[警告]%s %s\n' "$YEL" "$RST" "$*"; log "WARN  $*"; }
