@@ -1,0 +1,1279 @@
+#!/usr/bin/env bash
+#==============================================================================
+# xiansu - S-UI 服务器端口限速管理脚本
+#
+#  功能：
+#    1. 上下行双向限速（下行 tc/HTB 整形，上行 tc/police 或 IFB 整形）
+#    2. 限速数值可手动填写，默认 25 Mbps
+#    3. 自动识别出口网卡（eth0 / ens17 / enp0s3 ...），也可手动指定
+#    4. 端口限速三种模式：
+#         a) 全部端口  all           所有流量统一限速（含 SSH / 面板）[默认]
+#         b) 端口段    9000-9999     每个端口独立限速
+#         c) 指定端口 443,8443      每个端口独立限速
+#    5. 一键取消限速（彻底清理并恢复原 qdisc）
+#    6. systemd 开机自动恢复
+#
+#  依赖：iproute2（tc / ip）
+#  权限：root
+#
+#  用法： xiansu            进入中文交互菜单
+#         xiansu apply      按已保存配置静默应用（systemd 开机调用）
+#         xiansu clear      取消限速
+#         xiansu status     查看当前限速状态
+#         xiansu dry-run    预览将要下发的 tc 规则（不实际生效）
+#==============================================================================
+
+set -uo pipefail
+
+VERSION="1.3.0"
+CONF_DIR="/etc/xiansu"
+CONF_FILE="$CONF_DIR/config"
+UNIT_NAME="xiansu-limit.service"
+UNIT_FILE="/etc/systemd/system/$UNIT_NAME"
+LOG_FILE="/var/log/xiansu.log"
+APPLY_LOG="/tmp/xiansu-apply.log"
+IFB_DEV="ifb0"
+DEFAULT_RATE_MBIT="25"
+MAX_PORTS=2000
+IPV6_MAX_PORTS=512
+MAX_RATE_KBIT=4000000        # tc 速率字段为 32bit，上限约 4 Gbit/s
+
+# HTB 类编号
+CLS_OTHER=999                # 未受控流量（面板 / ACK / 代理回源）
+CLS_MGMT=998                 # 管理流量（SSH），保证不断连
+CLS_PORT_BASE=1000           # 受控端口类起始 minor
+HTB_R2Q=1000                 # HTB 量子 = rate/r2q，默认 10 会导致小类量子过大
+
+# HTB prio：数值小者优先被调度
+#   mgmt  最高：SSH 保底，任何时候都不被饿死
+#   other 次高：代理回源 / ACK / 面板等未受控流量，
+#               优先级高于端口类，保证代理取回链路始终通畅
+#   port  最低：受控端口，超出部分直接排队
+PRIO_MGMT=0
+PRIO_OTHER=1
+PRIO_PORT=2
+
+# flower 过滤器优先级：数值小者先匹配
+FILTER_MGMT_PRIO=0
+FILTER_PORT_PRIO=1
+
+RED=$'\033[1;31m'; GRN=$'\033[1;32m'; YEL=$'\033[1;33m'
+BLU=$'\033[1;34m'; CYN=$'\033[1;36m'; BLD=$'\033[1m'; RST=$'\033[0m'
+if [ ! -t 1 ]; then RED=""; GRN=""; YEL=""; BLU=""; CYN=""; BLD=""; RST=""; fi
+
+#---------------------------------------------------------------- 基础输出 --
+ts() { date '+%F %T'; }
+log() { printf '[%s] %s\n' "$(ts)" "$*" >>"$LOG_FILE" 2>/dev/null || true; }
+info() { printf '%s[信息]%s %s\n' "$BLU" "$RST" "$*"; log "INFO  $*"; }
+ok()   { printf '%s[成功]%s %s\n' "$GRN" "$RST" "$*"; log "OK    $*"; }
+warn() { printf '%s[警告]%s %s\n' "$YEL" "$RST" "$*"; log "WARN  $*"; }
+err()  { printf '%s[错误]%s %s\n' "$RED" "$RST" "$*" >&2; log "ERROR $*"; }
+die()  { err "$*"; exit 1; }
+
+# 读一行输入；EOF 时返回空串（避免重定向/管道下死循环），结果放入 REPLY
+prompt_read() {
+    printf '%s' "$1"
+    if ! IFS= read -r REPLY; then echo; REPLY=""; fi
+}
+
+#------------------------------------------------------------ 环境与依赖检查 --
+require_root() {
+    [ "$(id -u)" -eq 0 ] && return 0
+    if [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
+        printf '%s[提示]%s 需要 root 权限，正在通过 sudo 重新执行 ...\n' "$CYN" "$RST"
+        exec sudo -E bash "$0" "$@"
+    fi
+    die "本脚本需要 root 权限运行，请使用：sudo xiansu"
+}
+
+check_deps() {
+    local miss=""
+    command -v tc >/dev/null 2>&1 || miss="tc"
+    command -v ip >/dev/null 2>&1 || miss="$miss ip"
+    [ -n "$miss" ] && die "缺少命令：$miss ；请先安装 iproute2（apt-get install -y iproute2 或 yum install -y iproute）"
+}
+
+# 等待网卡出现（开机自启时网卡可能晚于服务就绪）
+wait_for_nic() {
+    local nic="$1" i=0
+    while [ "$i" -lt 30 ]; do
+        ip link show "$nic" >/dev/null 2>&1 && return 0
+        sleep 2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+#------------------------------------------------------------------ 网卡识别 --
+list_nics() {
+    local p n
+    for p in /sys/class/net/*; do
+        n=$(basename "$p")
+        [ "$n" = "lo" ] && continue
+        printf '%s ' "$n"
+    done
+    echo
+}
+
+detect_nic() {
+    local nic="" p n
+    # 1) 默认路由出口网卡（最准）
+    nic=$(ip -o route get 1.1.1.1 2>/dev/null |
+          awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    # 2) 默认路由
+    if [ -z "$nic" ]; then
+        nic=$(ip -o route show default 2>/dev/null |
+              awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    fi
+    # 3) 遍历物理网卡（排除虚拟设备）
+    if [ -z "$nic" ]; then
+        for p in /sys/class/net/*; do
+            n=$(basename "$p")
+            case "$n" in
+                lo|docker*|veth*|br-*|virbr*|vmnet*|vboxnet*|tun*|tap*|wg*|\
+                kube*|cali*|flannel*|cni*|lxc*|lxdbr*|zt*|ifb*|teql*|bond[0-9]*.[0-9]*)
+                    continue ;;
+            esac
+            [ -e "$p/device" ] || continue
+            nic="$n"; break
+        done
+    fi
+    # 4) 兜底
+    [ -z "$nic" ] && nic=$(ip -o link show 2>/dev/null | awk -F': ' '$2!="lo"{print $2; exit}' | cut -d@ -f1)
+    printf '%s' "$nic"
+}
+
+# 链路总速率（kbit）。读不到时按 10Gbit 估算，由调用方封顶
+link_speed_kbit() {
+    local nic="$1" s=""
+    s=$(cat "/sys/class/net/$nic/speed" 2>/dev/null || echo 0)
+    case "$s" in ''|*[!0-9]*) s=0 ;; esac
+    [ "$s" -le 0 ] && s=10000
+    echo $((s * 1000))
+}
+
+#-------------------------------------------------------------- 数值/端口解析 --
+parse_rate() {
+    local in="$1" v="" u=""
+    in=$(printf '%s' "$in" | tr -d ' ' | tr '[:lower:]' '[:upper:]')
+    [ -z "$in" ] && return 1
+    if   [[ "$in" =~ ^[0-9]+(\.[0-9]+)?$ ]];      then v="$in"; u=M
+    elif [[ "$in" =~ ^([0-9]+(\.[0-9]+)?)MBIT$ ]]; then v="${BASH_REMATCH[1]}"; u=M
+    elif [[ "$in" =~ ^([0-9]+(\.[0-9]+)?)M$ ]];    then v="${BASH_REMATCH[1]}"; u=M
+    elif [[ "$in" =~ ^([0-9]+(\.[0-9]+)?)GBIT$ ]]; then v="${BASH_REMATCH[1]}"; u=G
+    elif [[ "$in" =~ ^([0-9]+(\.[0-9]+)?)G$ ]];    then v="${BASH_REMATCH[1]}"; u=G
+    elif [[ "$in" =~ ^([0-9]+(\.[0-9]+)?)KBIT$ ]]; then v="${BASH_REMATCH[1]}"; u=K
+    elif [[ "$in" =~ ^([0-9]+(\.[0-9]+)?)K$ ]];    then v="${BASH_REMATCH[1]}"; u=K
+    else return 1
+    fi
+    awk -v v="$v" -v u="$u" 'BEGIN{
+        if (u=="M") k=v*1000; else if (u=="G") k=v*1000000; else k=v;
+        if (k < 8) { print "ERR"; exit 1 }
+        printf "%d", k
+    }'
+}
+
+expand_ports() {
+    local spec="$1" item a b i t out=""
+    for item in ${spec//,/ }; do
+        [ -z "$item" ] && continue
+        case "$item" in *[!0-9-]*) continue ;; esac
+        if [[ "$item" == *-* ]]; then
+            a="${item%%-*}"; b="${item##*-}"
+            [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || continue
+            [ "$a" -gt "$b" ] && { t="$a"; a="$b"; b="$t"; }
+            for ((i = a; i <= b; i++)); do out="$out $i"; done
+        else
+            out="$out $item"
+        fi
+    done
+    printf '%s' "$out" | tr ' ' '\n' | sed '/^$/d' | sort -n -u | tr '\n' ' '
+}
+
+kbit_to_mbit() { awk -v k="${1:-0}" 'BEGIN{printf "%g", k/1000}'; }
+
+# policer 突发桶大小：速率的 250ms，最小 16KB
+police_burst() {
+    local rate_kbit="$1" b
+    b=$((rate_kbit * 1000 / 8 / 4))
+    [ "$b" -lt 16384 ] && b=16384
+    echo "$b"
+}
+
+# HTB burst：令牌桶容量。
+# 关键：必须显式指定，不能让内核自动算。
+# 内核自动算出的值常常只有 1 个 MTU（如 5Mbit -> burst 1600b），
+# 桶一满一空就产生排队停顿，实测吞吐掉到标称值的 60~70%。
+# 取「速率的 100ms + 10 个 MTU」，既能吸收突发又不至于过度缓冲。
+htb_burst() {
+    local rate_kbit="$1" b
+    b=$((rate_kbit * 1000 / 8 / 10))
+    [ "$b" -lt 65536 ] && b=65536
+    echo "$b"
+}
+
+# 父类 burst：只需覆盖各子类 burst 之和（保证子类能借到令牌），
+# 不按整条链路算，避免 1Gbps 链路产生 12.5MB 这种无谓的缓冲区。
+htb_root_burst() {
+    local n="$1" per="$2" b
+    b=$((n * per))
+    [ "$b" -lt 65536 ] && b=65536
+    [ "$b" -gt 1048576 ] && b=1048576     # 上限 1MB
+    echo "$b"
+}
+
+#-------------------------------------------------------------------- 配置 --
+cfg_save() {
+    mkdir -p "$CONF_DIR" || return 1
+    {
+        echo "# xiansu 限速配置（脚本自动生成，勿手工编辑）"
+        echo "NIC=$1"
+        echo "RATE_KBIT=$2"
+        echo "SCOPE=$3"
+        echo "PORTS=$4"
+        echo "IPV6=$5"
+        echo "ENABLED=$6"
+        echo "OLD_ROOT=$7"
+        echo "UPLINK=$8"
+        echo "VERSION=$VERSION"
+    } >"$CONF_FILE"
+    chmod 600 "$CONF_FILE"
+}
+
+cfg_get() {
+    local k="$1" v=""
+    [ -f "$CONF_FILE" ] || { echo ""; return; }
+    v=$(grep -E "^${k}=" "$CONF_FILE" 2>/dev/null | head -n1 | cut -d= -f2-)
+    echo "$v"
+}
+
+#------------------------------------------------------------ 速率规划 --
+#  root    HTB 父类速率。必须 >= 所有子类速率之和，否则子类的保证值会被
+#          按比例缩放（单个端口就拿不到满额限速值）。同时不能低于链路上限，
+#          否则端口全空闲时整条链路也被压住。
+#  other   未受控流量保底（面板 / ACK / 代理回源），空闲时可借满链路
+#  mgmt    SSH 保底，保证改规则时不会把自己踢下线
+plan_rates() {
+    local nic="$1" rate_kbit="$2" scope="$3" n="$4"
+    local link root other mgmt sum
+    link=$(link_speed_kbit "$nic")
+    if [ "$scope" = "all" ]; then
+        other=$rate_kbit; mgmt=$rate_kbit; sum=$rate_kbit
+    else
+        other=$((link / 50))
+        [ "$other" -lt $((rate_kbit * 2)) ] && other=$((rate_kbit * 2))
+        mgmt=$((link / 200))
+        [ "$mgmt" -lt 2000 ] && mgmt=2000
+        sum=$((n * rate_kbit + other + mgmt))
+    fi
+    # 父类速率必须同时满足：
+    #   >= 链路上限（否则整条链路被人为压住）
+    #   >= 全部子类速率之和（否则子类保底被降级为按比例共享，单端口拿不到满额）
+    # 两者取大值后，按 tc 速率字段上限封顶（超出的部分由物理网卡兜底）
+    root=$link
+    [ "$root" -lt "$sum" ] && root=$sum
+    if [ "$root" -gt "$MAX_RATE_KBIT" ]; then
+        root=$MAX_RATE_KBIT
+    fi
+    [ "$other" -gt "$root" ] && other=$root
+    [ "$mgmt" -gt "$root" ] && mgmt=$root
+    echo "$root $other $mgmt"
+}
+
+#---------------------------------------------------------------- 规则生成 --
+#  ===== 下行（eth0 出口，服务器 → 客户端）=====
+#  HTB 类结构：
+#    1:1     父类   rate=root ceil=root
+#    1:998   管理   prio 0  rate=保底 ceil=保底     ← SSH 优先，永不断连
+#    1:10xx  端口类 prio 1  rate=限额 ceil=限额     ← 每端口独立硬顶
+#    1:999   其它   prio 2  rate=保底 ceil=root     ← 端口空闲时借满链路
+#  源端口 = 服务端口（服务端发往客户端的包）
+#
+#  ===== 上行 =====
+#  police 模式：ingress qdisc + police action，丢弃超额包
+#               入接口不变，防火墙规则不受影响（默认，安全）
+#  ifb    模式：重定向到 ifb0 再整形，排队而非丢包
+#               入接口会变成 ifb0，防火墙里 -i eth0 的规则将失效
+#
+gen_downlink() {
+    local nic="$1" rate_kbit="$2" scope="$3" ports="$4" ipv6="$5"
+    local root="$6" other="$7" mgmt="$8"
+    local -a plist
+    read -ra plist <<<"$ports"
+    local n=${#plist[@]} i p minor has22=0
+
+    for p in "${plist[@]}"; do [ "$p" = "22" ] && has22=1; done
+
+    local b_root b_rate b_other b_mgmt n_sub
+    b_rate=$(htb_burst "$rate_kbit")
+    b_other=$(htb_burst "$other")
+    b_mgmt=$(htb_burst "$mgmt")
+    # 父类 burst 覆盖所有子类 burst 之和
+    if [ "$scope" = "all" ]; then
+        n_sub=1
+    else
+        n_sub=$((n + 2))
+    fi
+    b_root=$(htb_root_burst "$n_sub" "$b_rate")
+
+    # r2q：量子 = rate/r2q。默认 r2q=10 时低速小类的量子过大，
+    # 内核会告警 "quantum of class X is big" 并降低调度精度。
+    echo "qdisc add dev $nic root handle 1: htb default $CLS_OTHER r2q $HTB_R2Q"
+    echo "class add dev $nic parent 1: classid 1:1 htb rate ${root}kbit ceil ${root}kbit burst ${b_root}b cburst ${b_root}b"
+
+    if [ "$scope" = "all" ]; then
+        echo "class add dev $nic parent 1:1 classid 1:$CLS_OTHER htb rate ${rate_kbit}kbit ceil ${rate_kbit}kbit burst ${b_rate}b cburst ${b_rate}b prio $PRIO_OTHER"
+        # 叶子队列挂 fq：BBR 依赖 fq 才能正确 pacing
+        echo "qdisc add dev $nic parent 1:$CLS_OTHER handle $CLS_OTHER: fq"
+        return 0
+    fi
+
+    # 管理类：仅当用户未把 22 列入受控端口时才生效
+    if [ "$has22" = "0" ]; then
+        echo "class add dev $nic parent 1:1 classid 1:$CLS_MGMT htb rate ${mgmt}kbit ceil ${mgmt}kbit burst ${b_mgmt}b cburst ${b_mgmt}b prio $PRIO_MGMT"
+        echo "qdisc add dev $nic parent 1:$CLS_MGMT handle $CLS_MGMT: fq"
+        echo "filter add dev $nic parent 1: protocol ip prio $FILTER_MGMT_PRIO flower ip_proto tcp src_port 22 flowid 1:$CLS_MGMT"
+        [ "$ipv6" = "1" ] && echo "filter add dev $nic parent 1: protocol ipv6 prio $FILTER_MGMT_PRIO flower ip_proto tcp src_port 22 flowid 1:$CLS_MGMT"
+    fi
+
+    for ((i = 0; i < n; i++)); do
+        p=${plist[$i]}; minor=$((CLS_PORT_BASE + i))
+        echo "class add dev $nic parent 1:1 classid 1:$minor htb rate ${rate_kbit}kbit ceil ${rate_kbit}kbit burst ${b_rate}b cburst ${b_rate}b prio $PRIO_PORT"
+        echo "qdisc add dev $nic parent 1:$minor handle $minor: fq"
+    done
+
+    # 其它类最后建：它允许借满链路，需要所有端口类都存在后才不会误吞流量
+    echo "class add dev $nic parent 1:1 classid 1:$CLS_OTHER htb rate ${other}kbit ceil ${root}kbit burst ${b_other}b cburst ${b_other}b prio $PRIO_OTHER"
+    echo "qdisc add dev $nic parent 1:$CLS_OTHER handle $CLS_OTHER: fq"
+
+    for ((i = 0; i < n; i++)); do
+        p=${plist[$i]}; minor=$((CLS_PORT_BASE + i))
+        echo "filter add dev $nic parent 1: protocol ip prio $FILTER_PORT_PRIO flower ip_proto tcp src_port $p flowid 1:$minor"
+        echo "filter add dev $nic parent 1: protocol ip prio $FILTER_PORT_PRIO flower ip_proto udp src_port $p flowid 1:$minor"
+    done
+    if [ "$ipv6" = "1" ]; then
+        for ((i = 0; i < n; i++)); do
+            p=${plist[$i]}; minor=$((CLS_PORT_BASE + i))
+            echo "filter add dev $nic parent 1: protocol ipv6 prio $FILTER_PORT_PRIO flower ip_proto tcp src_port $p flowid 1:$minor"
+            echo "filter add dev $nic parent 1: protocol ipv6 prio $FILTER_PORT_PRIO flower ip_proto udp src_port $p flowid 1:$minor"
+        done
+    fi
+}
+
+gen_uplink_police() {
+    local nic="$1" rate_kbit="$2" scope="$3" ports="$4" ipv6="$5"
+    local burst; burst=$(police_burst "$rate_kbit")
+    local -a plist
+    read -ra plist <<<"$ports"
+    local n=${#plist[@]} i p
+
+    if [ "$scope" = "all" ]; then
+        echo "filter add dev $nic parent ffff: protocol all prio 1 u32 match u32 0 0 action police rate ${rate_kbit}kbit burst ${burst}b conform-exceed drop"
+        return 0
+    fi
+    for ((i = 0; i < n; i++)); do
+        p=${plist[$i]}
+        echo "filter add dev $nic parent ffff: protocol ip prio 1 flower ip_proto tcp dst_port $p action police rate ${rate_kbit}kbit burst ${burst}b conform-exceed drop"
+        echo "filter add dev $nic parent ffff: protocol ip prio 1 flower ip_proto udp dst_port $p action police rate ${rate_kbit}kbit burst ${burst}b conform-exceed drop"
+    done
+    if [ "$ipv6" = "1" ]; then
+        for ((i = 0; i < n; i++)); do
+            p=${plist[$i]}
+            echo "filter add dev $nic parent ffff: protocol ipv6 prio 1 flower ip_proto tcp dst_port $p action police rate ${rate_kbit}kbit burst ${burst}b conform-exceed drop"
+            echo "filter add dev $nic parent ffff: protocol ipv6 prio 1 flower ip_proto udp dst_port $p action police rate ${rate_kbit}kbit burst ${burst}b conform-exceed drop"
+        done
+    fi
+}
+
+gen_uplink_ifb() {
+    local nic="$1" rate_kbit="$2" scope="$3" ports="$4" ipv6="$5"
+    local root="$6" other="$7" mgmt="$8"
+    local -a plist
+    read -ra plist <<<"$ports"
+    local n=${#plist[@]} i p minor
+
+    # 重定向到 ifb0（u32 match u32 0 0 兼容性最好，不依赖 cls_matchall 模块）
+    if [ "$scope" = "all" ]; then
+        echo "filter add dev $nic parent ffff: protocol all prio 1 u32 match u32 0 0 action mirred egress redirect dev $IFB_DEV"
+    else
+        for ((i = 0; i < n; i++)); do
+            p=${plist[$i]}
+            echo "filter add dev $nic parent ffff: protocol ip prio 1 flower ip_proto tcp dst_port $p action mirred egress redirect dev $IFB_DEV"
+            echo "filter add dev $nic parent ffff: protocol ip prio 1 flower ip_proto udp dst_port $p action mirred egress redirect dev $IFB_DEV"
+        done
+        if [ "$ipv6" = "1" ]; then
+            for ((i = 0; i < n; i++)); do
+                p=${plist[$i]}
+                echo "filter add dev $nic parent ffff: protocol ipv6 prio 1 flower ip_proto tcp dst_port $p action mirred egress redirect dev $IFB_DEV"
+                echo "filter add dev $nic parent ffff: protocol ipv6 prio 1 flower ip_proto udp dst_port $p action mirred egress redirect dev $IFB_DEV"
+            done
+        fi
+    fi
+
+    # ifb0 上整形（目的端口 = 服务端口）
+    local b_root b_rate b_other n_sub
+    b_rate=$(htb_burst "$rate_kbit")
+    b_other=$(htb_burst "$other")
+    if [ "$scope" = "all" ]; then n_sub=1; else n_sub=$((n + 2)); fi
+    b_root=$(htb_root_burst "$n_sub" "$b_rate")
+
+    echo "qdisc add dev $IFB_DEV root handle 1: htb default $CLS_OTHER r2q $HTB_R2Q"
+    echo "class add dev $IFB_DEV parent 1: classid 1:1 htb rate ${root}kbit ceil ${root}kbit burst ${b_root}b cburst ${b_root}b"
+    if [ "$scope" = "all" ]; then
+        echo "class add dev $IFB_DEV parent 1:1 classid 1:$CLS_OTHER htb rate ${rate_kbit}kbit ceil ${rate_kbit}kbit burst ${b_rate}b cburst ${b_rate}b prio $PRIO_OTHER"
+        echo "qdisc add dev $IFB_DEV parent 1:$CLS_OTHER handle $CLS_OTHER: fq"
+        return 0
+    fi
+    for ((i = 0; i < n; i++)); do
+        p=${plist[$i]}; minor=$((CLS_PORT_BASE + i))
+        echo "class add dev $IFB_DEV parent 1:1 classid 1:$minor htb rate ${rate_kbit}kbit ceil ${rate_kbit}kbit burst ${b_rate}b cburst ${b_rate}b prio $PRIO_PORT"
+        echo "qdisc add dev $IFB_DEV parent 1:$minor handle $minor: fq"
+    done
+    echo "class add dev $IFB_DEV parent 1:1 classid 1:$CLS_OTHER htb rate ${other}kbit ceil ${root}kbit burst ${b_other}b cburst ${b_other}b prio $PRIO_OTHER"
+    echo "qdisc add dev $IFB_DEV parent 1:$CLS_OTHER handle $CLS_OTHER: fq"
+    for ((i = 0; i < n; i++)); do
+        p=${plist[$i]}; minor=$((CLS_PORT_BASE + i))
+        echo "filter add dev $IFB_DEV parent 1: protocol ip prio $FILTER_PORT_PRIO flower ip_proto tcp dst_port $p flowid 1:$minor"
+        echo "filter add dev $IFB_DEV parent 1: protocol ip prio $FILTER_PORT_PRIO flower ip_proto udp dst_port $p flowid 1:$minor"
+    done
+    if [ "$ipv6" = "1" ]; then
+        for ((i = 0; i < n; i++)); do
+            p=${plist[$i]}; minor=$((CLS_PORT_BASE + i))
+            echo "filter add dev $IFB_DEV parent 1: protocol ipv6 prio $FILTER_PORT_PRIO flower ip_proto tcp dst_port $p flowid 1:$minor"
+            echo "filter add dev $IFB_DEV parent 1: protocol ipv6 prio $FILTER_PORT_PRIO flower ip_proto udp dst_port $p flowid 1:$minor"
+        done
+    fi
+}
+
+# 下发 tc 规则：先批量（快），失败则逐条重放定位问题
+apply_tc_rules() {
+    local rule_file="$1"
+    : >"$APPLY_LOG"
+    # 注意：tc 的 -b 需要紧跟文件名。写成 `tc -b -force 文件` 会被 getopt
+    # 当成「批处理文件名 = -force」，导致真正的规则文件根本没被读取。
+    tc -b "$rule_file" >>"$APPLY_LOG" 2>&1
+    return $?
+}
+
+# 逐条重放定位问题：先清干净，保证重放从零开始
+pinpoint_fail() {
+    local rule_file="$1" nic="$2" line out
+    local -a args
+    tc qdisc del dev "$nic" ingress 2>/dev/null || true
+    tc qdisc del dev "$nic" root 2>/dev/null || true
+    tc qdisc del dev "$IFB_DEV" root 2>/dev/null || true
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        read -ra args <<<"$line"
+        if ! out=$(tc "${args[@]}" 2>&1); then
+            err "失败命令：tc ${args[*]}"
+            [ -n "$out" ] && printf '%s\n' "$out" >&2
+            return 1
+        fi
+    done <"$rule_file"
+    return 0
+}
+
+# 统计某设备某父节点下的过滤器条数（按 'filter ' 开头行计数，最稳）
+count_filters() {
+    local dev="$1" parent="$2" out n
+    case "$parent" in
+        ingress) out=$(tc filter show dev "$dev" ingress 2>/dev/null) ;;
+        *)       out=$(tc filter show dev "$dev" parent "$parent" 2>/dev/null) ;;
+    esac
+    n=$(printf '%s' "$out" | grep -c '^filter ')
+    [ "$n" -eq 0 ] && n=$(printf '%s' "$out" | grep -c 'pref ')
+    echo "$n"
+}
+
+# 校验下行规则是否真的生效
+verify_downlink() {
+    local nic="$1" scope="$2" ports="$3" ipv6="$4" has22="$5"
+    local want_class want_filter have_class have_filter
+    local -a plist
+    read -ra plist <<<"$ports"
+    local n=${#plist[@]}
+
+    if [ "$scope" = "all" ]; then
+        want_class=2; want_filter=0
+    else
+        want_class=$((n + 2))
+        [ "$has22" = "0" ] && want_class=$((want_class + 1))
+        want_filter=$((n * 2))
+        [ "$has22" = "0" ] && want_filter=$((want_filter + 1))
+        [ "$ipv6" = "1" ] && want_filter=$((want_filter + n * 2))
+        [ "$ipv6" = "1" ] && [ "$has22" = "0" ] && want_filter=$((want_filter + 1))
+    fi
+
+    have_class=$(tc class show dev "$nic" 2>/dev/null | grep -c 'class htb')
+    have_filter=$(count_filters "$nic" 1:)
+
+    if [ "$have_class" -lt "$want_class" ]; then
+        err "下行类数量校验失败：期望 $want_class 实际 $have_class"
+        return 1
+    fi
+    if [ "$want_filter" -gt 0 ] && [ "$have_filter" -lt "$want_filter" ]; then
+        err "下行过滤器数量校验失败：期望 $want_filter 实际 $have_filter"
+        return 1
+    fi
+    return 0
+}
+
+# 校验上行规则是否真的生效
+verify_uplink() {
+    local nic="$1" scope="$2" ports="$3" ipv6="$4" mode="$5"
+    local want have wantc
+    local -a plist
+    read -ra plist <<<"$ports"
+    local n=${#plist[@]}
+
+    if [ "$scope" = "all" ]; then
+        want=1
+    else
+        want=$((n * 2))
+        [ "$ipv6" = "1" ] && want=$((want + n * 2))
+    fi
+
+    if [ "$mode" = "ifb" ]; then
+        have=$(count_filters "$nic" ingress)
+        if [ "$have" -lt "$want" ]; then
+            err "上行重定向过滤器校验失败：期望 $want 实际 $have"
+            return 1
+        fi
+        wantc=2
+        [ "$scope" != "all" ] && wantc=$((n + 2))
+        have=$(tc class show dev "$IFB_DEV" 2>/dev/null | grep -c 'class htb')
+        if [ "$have" -lt "$wantc" ]; then
+            err "IFB 类数量校验失败：期望 $wantc 实际 $have"
+            return 1
+        fi
+    else
+        have=$(count_filters "$nic" ingress)
+        if [ "$have" -lt "$want" ]; then
+            err "上行 policer 过滤器校验失败：期望 $want 实际 $have"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+#---------------------------------------------------------------- 规则应用 --
+apply_rules() {
+    local nic="$1" rate_kbit="$2" scope="$3" ports="$4" ipv6="$5" mode="$6"
+    local rule_file plan root other mgmt has22=0 p
+    local attempt max_attempt floor_kbit ok_apply
+
+    local -a plist
+    read -ra plist <<<"$ports"
+    local n=${#plist[@]}
+
+    if [ "$n" -gt "$MAX_PORTS" ]; then
+        die "端口数量 $n 超过上限 $MAX_PORTS，请缩小端口范围"
+    fi
+    if [ "$ipv6" = "1" ] && [ "$n" -gt "$IPV6_MAX_PORTS" ]; then
+        warn "端口数 $n 超过 IPv6 限速上限 $IPV6_MAX_PORTS，本次跳过 IPv6 限速"
+        ipv6=0
+    fi
+    for p in "${plist[@]}"; do [ "$p" = "22" ] && has22=1; done
+
+    plan=$(plan_rates "$nic" "$rate_kbit" "$scope" "$n")
+    read -r root other mgmt <<<"$plan"
+
+    info "网卡：$nic   速率：$(kbit_to_mbit "$rate_kbit") Mbps   模式：$scope   端口数：$n   上行：$mode"
+
+    # 父类速率过高时内核会拒绝（HTB 速率字段有上限），失败后逐级降级重试
+    floor_kbit=$((rate_kbit * 4))
+    [ "$floor_kbit" -lt 100000 ] && floor_kbit=100000
+    attempt=0
+    max_attempt=3
+
+    while :; do
+        attempt=$((attempt + 1))
+
+        # ---------- 清理旧规则（必须先于 IFB 创建）----------
+        tc qdisc del dev "$nic" ingress 2>/dev/null || true
+        tc qdisc del dev "$nic" root 2>/dev/null || true
+        # 兜底：删掉可能残留的旧 class（部分内核不会随 root 一起清理）
+        tc class del dev "$nic" 2>/dev/null || true
+        tc qdisc del dev "$IFB_DEV" root 2>/dev/null || true
+        ip link del "$IFB_DEV" 2>/dev/null || true
+
+        # ---------- 准备 IFB（仅 ifb 模式需要）----------
+        # 顺序很关键：必须在上一步「清理」之后创建，否则会被删掉，
+        # 导致后续 mirred redirect 报 "Cannot find device ifb0"
+        if [ "$mode" = "ifb" ]; then
+            modprobe ifb numifbs=0 2>/dev/null || modprobe ifb 2>/dev/null || true
+            if ! ip link add "$IFB_DEV" type ifb 2>/dev/null; then
+                # ifb 模块不可用时降级为 police，明确告知用户
+                warn "IFB 设备创建失败，自动降级为 police 限速模式"
+                mode="police"
+                EFFECTIVE_UPLINK="police"
+            else
+                ip link set "$IFB_DEV" up || die "启动 IFB 设备失败"
+                local mtu; mtu=$(cat "/sys/class/net/$nic/mtu" 2>/dev/null || echo 1500)
+                ip link set "$IFB_DEV" mtu "$mtu" 2>/dev/null || true
+                ip link show "$IFB_DEV" >/dev/null 2>&1 ||
+                    die "IFB 设备创建后仍不可用，请检查内核 ifb 模块"
+            fi
+        fi
+
+        # ---------- 组装规则 ----------
+        rule_file=$(mktemp /tmp/xiansu.XXXXXX.rules)
+        {
+            gen_downlink "$nic" "$rate_kbit" "$scope" "$ports" "$ipv6" "$root" "$other" "$mgmt"
+            echo "qdisc add dev $nic handle ffff: ingress"
+            if [ "$mode" = "ifb" ]; then
+                gen_uplink_ifb "$nic" "$rate_kbit" "$scope" "$ports" "$ipv6" "$root" "$other" "$mgmt"
+            else
+                gen_uplink_police "$nic" "$rate_kbit" "$scope" "$ports" "$ipv6"
+            fi
+        } >"$rule_file"
+
+        if [ "$n" -gt 20 ]; then
+            printf '  正在下发 %s 条 tc 规则，请稍候 ...\n' "$(wc -l <"$rule_file" | tr -d ' ')"
+        fi
+
+        ok_apply=0
+        if apply_tc_rules "$rule_file"; then
+            if verify_downlink "$nic" "$scope" "$ports" "$ipv6" "$has22" &&
+               verify_uplink "$nic" "$scope" "$ports" "$ipv6" "$mode"; then
+                ok_apply=1
+            else
+                err "规则校验未通过"
+            fi
+        else
+            err "规则下发失败，正在逐条定位问题 ..."
+            pinpoint_fail "$rule_file" "$nic" || true
+            # 逐条重放若全部成功（偶发故障），再校验一次
+            if verify_downlink "$nic" "$scope" "$ports" "$ipv6" "$has22" &&
+               verify_uplink "$nic" "$scope" "$ports" "$ipv6" "$mode"; then
+                ok_apply=1
+            fi
+        fi
+
+        if [ "$ok_apply" = "1" ]; then
+            rm -f "$rule_file"
+            EFFECTIVE_UPLINK="$mode"
+            return 0
+        fi
+
+        cp -f "$rule_file" "/tmp/xiansu-failed.rules" 2>/dev/null || true
+        rm -f "$rule_file"
+
+        # ---------- 降级父类速率后重试 ----------
+        # 仅当失败原因可能是「速率过高」时才值得重试；
+        # 设备不存在 / 语法错误这类问题重试无意义，直接失败。
+        if grep -qiE 'cannot find device|no such device|illegal|bad action|parse_|not supported|unknown' "$APPLY_LOG"; then
+            clear_rules "$nic" ""
+            err "最后错误日志："
+            tail -n 15 "$APPLY_LOG" >&2 2>/dev/null
+            die "已回滚全部限速规则，当前网络不受影响。错误属配置/环境问题，降级重试无效，请看上方日志"
+        fi
+        if [ "$attempt" -ge "$max_attempt" ] || [ "$root" -le "$floor_kbit" ]; then
+            clear_rules "$nic" ""
+            err "最后错误日志："
+            tail -n 15 "$APPLY_LOG" >&2 2>/dev/null
+            die "已回滚全部限速规则，当前网络不受影响。失败规则已存至 /tmp/xiansu-failed.rules，完整日志见 /tmp/xiansu-apply.log"
+        fi
+        root=$((root / 2))
+        [ "$root" -lt "$floor_kbit" ] && root=$floor_kbit
+        warn "下发失败，父类速率降级为 $(kbit_to_mbit "$root") Mbps 后重试"
+    done
+}
+
+#---------------------------------------------------------------- 规则清理 --
+clear_rules() {
+    local nic="$1" old_root="$2"
+    [ -z "$nic" ] && nic=$(detect_nic)
+
+    tc qdisc del dev "$nic" ingress 2>/dev/null || true
+    tc qdisc del dev "$nic" root 2>/dev/null || true
+    tc qdisc del dev "$IFB_DEV" root 2>/dev/null || true
+    ip link del "$IFB_DEV" 2>/dev/null || true
+
+    # 恢复原先的 root qdisc（如 BBR 使用的 fq）
+    case "$old_root" in
+        fq|fq_codel) tc qdisc replace dev "$nic" root "$old_root" 2>/dev/null || true ;;
+    esac
+    return 0
+}
+
+#-------------------------------------------- 原有 qdisc 策略的备份与还原 --
+#  应用限速会替换 root qdisc，用户原有策略（如 BBR 用的 htb + class）
+#  必须先完整备份，取消限速时原样还原，不能只还原 qdisc 类型。
+BACKUP_DIR="$CONF_DIR/backup"
+
+# 实际生效的上行模式。IFB 创建失败时会从 ifb 降级为 police，
+# 此时若仍把 ifb 写进配置，状态显示就会与内核实际行为不符。
+EFFECTIVE_UPLINK=""
+
+save_orig_qdisc() {
+    local nic="$1"
+    mkdir -p "$BACKUP_DIR" 2>/dev/null || return 1
+    local d="$BACKUP_DIR/$nic"
+    mkdir -p "$d" 2>/dev/null || return 1
+
+    # tc -f 导出的是「可回放」格式，每行形如：
+    #   qdisc htb 1: root ...
+    #   class htb 1:1 root 1: ...
+    #   filter protocol ip pref 1 ...
+    # 还原时用 tc -b 回放即可，不需要解析文本。
+    tc -f qdisc show dev "$nic"  > "$d/qdisc.f" 2>/dev/null
+    tc -f class show dev "$nic"  > "$d/class.f" 2>/dev/null
+    tc -f filter show dev "$nic" > "$d/filter.f" 2>/dev/null
+
+    # 记录 root qdisc 类型，便于无备份时兜底还原
+    tc qdisc show dev "$nic" 2>/dev/null |
+        grep -E '^[a-z_]+ .* root ' | awk '{print $1; exit}' > "$d/rootkind.txt"
+    [ -s "$d/rootkind.txt" ] || echo "" > "$d/rootkind.txt"
+
+    echo "$d" > "$BACKUP_DIR/current"
+    log "已备份 $nic 的原有 qdisc 策略到 $d"
+}
+
+# 还原：优先用 tc -f 备份原样回放
+restore_orig_qdisc() {
+    local nic="$1"
+    local d="$BACKUP_DIR/$nic"
+    [ -d "$d" ] || return 1
+
+    tc qdisc del dev "$nic" root 2>/dev/null || true
+
+    local kind; kind=$(cat "$d/rootkind.txt" 2>/dev/null)
+
+    # 有可回放备份：按 qdisc -> class -> filter 顺序还原
+    if [ -s "$d/qdisc.f" ]; then
+        local f
+        for f in qdisc class filter; do
+            [ -s "$d/$f.f" ] || continue
+            tc -b "$d/$f.f" >>"$APPLY_LOG" 2>&1
+        done
+        log "已按备份还原 $nic 的原有 qdisc 策略"
+        return 0
+    fi
+
+    # 无备份：按记录的类型兜底
+    case "$kind" in
+        fq)       tc qdisc replace dev "$nic" root fq 2>/dev/null || true ;;
+        fq_codel) tc qdisc replace dev "$nic" root fq_codel 2>/dev/null || true ;;
+        "") : ;;
+        *)        tc qdisc replace dev "$nic" root "$kind" 2>/dev/null || true ;;
+    esac
+    log "已按 qdisc 类型（$kind）兜底还原 $nic"
+    return 0
+}
+
+#------------------------------------------------------------ systemd 管理 --
+script_path() {
+    local p="$0" r=""
+    if command -v readlink >/dev/null 2>&1; then
+        r=$(readlink -f "$p" 2>/dev/null) && [ -n "$r" ] && p="$r"
+    fi
+    printf '%s' "$p"
+}
+
+install_service() {
+    local self; self=$(script_path)
+    cat >"$UNIT_FILE" <<EOF
+[Unit]
+Description=xiansu traffic shaping (tc/HTB)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$self apply
+ExecStop=$self clear --service --quiet
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "$UNIT_FILE"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable "$UNIT_NAME" >/dev/null 2>&1 || true
+}
+
+disable_service() { systemctl disable "$UNIT_NAME" >/dev/null 2>&1 || true; }
+service_enabled() { systemctl is-enabled "$UNIT_NAME" 2>/dev/null || echo unknown; }
+
+#------------------------------------------------- systemd 服务子命令 --
+# 供一键安装脚本调用：仅部署服务单元文件，不改变当前限速状态。
+cmd_install_service() {
+    install_service
+    if systemctl is-enabled "$UNIT_NAME" >/dev/null 2>&1; then
+        ok "开机自恢复服务已就绪：$UNIT_NAME（enabled）"
+    else
+        warn "服务单元已写入但未能 enable，请手动执行：systemctl enable $UNIT_NAME"
+    fi
+    printf ' 说明：服务会在下次开机时按已保存的配置恢复限速；\n'
+    printf '       若尚未配置限速，请先运行 xiansu 完成一次设置。\n'
+}
+
+cmd_uninstall_service() {
+    disable_service
+    rm -f "$UNIT_FILE"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    ok "开机自恢复服务已移除"
+}
+
+#------------------------------------------------------------ 状态展示 --
+#------------------------------------------------------------ 内核状态摘要 --
+# tc 的原始输出里含有超长行（例如 qdisc fq ... horizon_drop 一行能到 200+ 字符），
+# 直接贴到终端会把窗口撑爆、影响阅读。这里只提取关键字段做摘要，
+# 需要完整原始输出时用 `xiansu raw` 查看。
+kernel_summary() {
+    local nic="$1"
+    local qd rootkind r2q defc n_fq n_cls parent_line repr
+
+    qd=$(tc qdisc show dev "$nic" 2>/dev/null)
+
+    rootkind=$(printf '%s\n' "$qd" | awk '$0 ~ / root / && $0 !~ /parent/ {print $2; exit}')
+    r2q=$(printf '%s\n' "$qd" | awk '$0 ~ / root / {for(i=1;i<=NF;i++) if($i=="r2q"){print $(i+1); exit}}')
+    defc=$(printf '%s\n' "$qd" | awk '$0 ~ / root / {for(i=1;i<=NF;i++) if($i=="default"){print $(i+1); exit}}')
+    n_fq=$(printf '%s\n' "$qd" | grep -c '^qdisc fq')
+
+    printf ' 根队列   : %s' "${rootkind:-（无）}"
+    [ -n "$r2q" ]  && printf '   r2q %s' "$r2q"
+    [ -n "$defc" ] && printf '   默认类 %s' "${defc#0x}"
+    printf '\n'
+    if printf '%s\n' "$qd" | grep -q '^qdisc ingress'; then
+        printf ' ingress  : 已挂载\n'
+    fi
+
+    # 父类（含 " root " 的那一条）
+    parent_line=$(tc class show dev "$nic" 2>/dev/null | awk '$0 ~ / root / {print; exit}')
+    if [ -n "$parent_line" ]; then
+        printf ' 父类     : %s\n' "$(
+            printf '%s' "$parent_line" | awk '{
+                r=""; c="";
+                for(i=1;i<=NF;i++){ if($i=="rate") r=$(i+1); else if($i=="ceil") c=$(i+1) }
+                printf "%s   rate %s / ceil %s", $3, r, c
+            }'
+        )"
+    fi
+
+    # 子类摘要
+    repr=$(tc class show dev "$nic" 2>/dev/null | awk '$0 ~ / parent / {
+        cid=$3; r=""; c=""; p="";
+        for(i=1;i<=NF;i++){
+            if($i=="rate") r=$(i+1);
+            else if($i=="ceil") c=$(i+1);
+            else if($i=="prio") p=$(i+1);
+        }
+        if(cid != "") printf "%s\t%s\t%s\t%s\n", cid, r, c, p
+    }')
+    n_cls=$(printf '%s' "$repr" | grep -c .)
+    if [ "$n_cls" -gt 0 ]; then
+        printf ' 限速类   : 共 %s 个\n' "$n_cls"
+        printf '%s\n' "$repr" | head -n 3 | while IFS=$'\t' read -r cid r c p; do
+            printf '             %-8s %-9s / %-9s %s\n' \
+                "$cid" "$r" "$c" "$( [ -n "$p" ] && printf 'prio %s' "$p" )"
+        done
+        [ "$n_cls" -gt 3 ] &&
+            printf '             …… 其余 %s 个类（用 xiansu raw 查看全部）\n' "$((n_cls - 3))"
+    else
+        printf ' 限速类   : 无\n'
+    fi
+
+    [ "$n_fq" -gt 0 ] && printf ' 叶子队列 : fq × %s（BBR pacing）\n' "$n_fq"
+
+    # IFB 状态（只给一行结论，不贴原始 qdisc）
+    if ip link show "$IFB_DEV" >/dev/null 2>&1; then
+        local ifb_cls
+        ifb_cls=$(tc class show dev "$IFB_DEV" 2>/dev/null | grep -c '^class ')
+        printf ' IFB      : %s 已启用（%s 个类）\n' "$IFB_DEV" "$ifb_cls"
+    else
+        printf ' IFB      : 未启用\n'
+    fi
+}
+
+# 完整原始输出（排障用）
+cmd_raw() {
+    local nic
+    nic=$(cfg_get NIC); [ -z "$nic" ] && nic=$(detect_nic)
+    printf '%s==== %s 完整 tc 原始输出 ====%s\n' "$BLD" "$nic" "$RST"
+    printf '\n%s---- qdisc ----%s\n' "$BLD" "$RST"
+    tc qdisc show dev "$nic" 2>/dev/null || printf '（无）\n'
+    printf '\n%s---- class ----%s\n' "$BLD" "$RST"
+    tc class show dev "$nic" 2>/dev/null || printf '（无）\n'
+    printf '\n%s---- filter (ingress) ----%s\n' "$BLD" "$RST"
+    tc filter show dev "$nic" ingress 2>/dev/null || printf '（无）\n'
+    if ip link show "$IFB_DEV" >/dev/null 2>&1; then
+        printf '\n%s---- %s qdisc ----%s\n' "$BLD" "$IFB_DEV" "$RST"
+        tc qdisc show dev "$IFB_DEV" 2>/dev/null
+        printf '\n%s---- %s class ----%s\n' "$BLD" "$IFB_DEV" "$RST"
+        tc class show dev "$IFB_DEV" 2>/dev/null
+    fi
+}
+
+show_status() {
+    local nic rate scope ports enabled old uplink
+    nic=$(cfg_get NIC); [ -z "$nic" ] && nic=$(detect_nic)
+    rate=$(cfg_get RATE_KBIT); scope=$(cfg_get SCOPE); ports=$(cfg_get PORTS)
+    enabled=$(cfg_get ENABLED); old=$(cfg_get OLD_ROOT); uplink=$(cfg_get UPLINK)
+
+    printf '%s================ 当前限速状态 ================%s\n' "$BLD" "$RST"
+    printf ' 出口网卡   : %s\n' "$nic"
+    if [ -n "$rate" ] && [ "$enabled" = "1" ]; then
+        printf ' 限速状态   : %s已启用%s\n' "$GRN" "$RST"
+        printf ' 限速速率   : %s Mbps（下行 / 上行 各自独立）\n' "$(kbit_to_mbit "$rate")"
+        case "$scope" in
+            all)  printf ' 端口范围   : 全部端口（含 SSH / 面板，共享总额度）\n' ;;
+            list) printf ' 端口范围   : %s\n' "$ports" ;;
+            *)    printf ' 端口范围   : 未设置\n' ;;
+        esac
+        printf ' 上行方式   : %s\n' "$( [ "$uplink" = "ifb" ] && echo 'IFB 整形（排队不丢包）' || echo 'police 限速（丢包，不改入接口）' )"
+        printf ' IPv6 限速  : %s\n' "$( [ "$(cfg_get IPV6)" = "1" ] && echo 启用 || echo 关闭 )"
+    else
+        printf ' 限速状态   : 未启用\n'
+    fi
+    printf ' 开机自恢复 : %s\n' "$(service_enabled)"
+    [ -n "$old" ] && printf ' 原 qdisc   : %s（取消限速时自动恢复）\n' "$old"
+
+    printf '\n%s---- 内核生效摘要 ----%s\n' "$BLD" "$RST"
+    kernel_summary "$nic"
+    printf '\n 提示：需要完整 tc 原始输出请执行 xiansu raw\n'
+}
+
+#------------------------------------------------------------ 交互：设置 --
+do_setup() {
+    local nic rate scope spec ports ipv6 n old_root ans auto mode
+    printf '\n%s########## 设置限速 ##########%s\n' "$BLD" "$RST"
+
+    # --- 网卡 ---
+    auto=$(detect_nic)
+    printf '检测到出口网卡：%s%s%s\n' "$CYN" "${auto:-未检测到}" "$RST"
+    prompt_read '使用哪个网卡？直接回车用检测值，输入 l 查看全部网卡：'
+    ans="$REPLY"
+    case "$ans" in
+        l|L) nic="" ;;
+        "")  nic="$auto" ;;
+        *)  nic="$ans" ;;
+    esac
+    if [ -z "$nic" ]; then
+        printf '可用网卡：%s\n' "$(list_nics)"
+        prompt_read '请输入网卡名：'
+        nic="$REPLY"
+    fi
+    [ -z "$nic" ] && die "网卡不能为空"
+    ip link show "$nic" >/dev/null 2>&1 ||
+        die "网卡 $nic 不存在，可用网卡：$(list_nics)"
+
+    # --- 速率 ---
+    # 红色实测提示：内核限速存在固定开销，实测值约为标称值的 86%，
+    # 提示用户按需上调，避免「设 25 实测只有 21」的困惑。
+    printf '%s\n' "${RED}【实测提示】实际测速约为限速值的 86%，推荐酌情多设置约 14%（例：想实测 25M，请填 29）${RST}"
+    prompt_read "限速速率（Mbps，可用 25 / 50M / 1G），直接回车默认 ${DEFAULT_RATE_MBIT}："
+    ans="$REPLY"
+    [ -z "$ans" ] && ans="$DEFAULT_RATE_MBIT"
+    rate=$(parse_rate "$ans")
+    if [ -z "$rate" ] || [ "$rate" = "ERR" ]; then
+        die "速率格式不正确：$ans（示例：25、50M、1G）"
+    fi
+
+    # --- 端口模式 ---
+    printf '\n%s端口限速模式：%s\n' "$BLD" "$RST"
+    printf '  [1] 全部端口（所有流量统一限速，含 SSH 与面板）\n'
+    printf '  [2] 端口段（例：9000-9999，每个端口独立限速）\n'
+    printf '  [3] 指定端口（例：443,8443，可混写 80,1000-1005）\n'
+    prompt_read '请选择 [1-3]，直接回车用 [1]：'
+    ans="$REPLY"
+    case "$ans" in
+        1|"")
+            scope="all"; spec="all"; ports=""; n=0
+            warn "全部端口模式：SSH（22）与 S-UI 面板流量也会被限制在 $(kbit_to_mbit "$rate") Mbps"
+            ;;
+        2|3)
+            scope="list"
+            if [ "$ans" = "2" ]; then
+                prompt_read '请输入端口段（例：9000-9999，多段用英文逗号分隔）：'
+            else
+                prompt_read '请输入端口（多个用英文逗号分隔，用 - 表示范围）：'
+            fi
+            spec="$REPLY"
+            [ -z "$spec" ] && die "端口不能为空"
+            ports=$(expand_ports "$spec")
+            n=$(printf '%s' "$ports" | wc -w | tr -d ' ')
+            [ "$n" -eq 0 ] && die "没有解析到有效端口，请检查输入"
+            [ "$n" -gt "$MAX_PORTS" ] &&
+                die "解析出 $n 个端口，超过上限 $MAX_PORTS，请缩小范围"
+            printf '已解析 %s 个端口：%s\n' "$n" "$(printf '%s' "$ports" | cut -c1-120)"
+            ;;
+        *) die "无效选择" ;;
+    esac
+
+    # --- 上行方式 ---
+    # 默认 IFB：排队整形不丢包，实测速率能贴近标称值；
+    # 若内核缺少 ifb 模块，apply_rules 会自动降级为 police 并明确提示。
+    mode="ifb"
+    printf '\n%s上行（客户端 → 服务器）限速方式：%s\n' "$BLD" "$RST"
+    printf '  [1] police 限速（丢弃超额包，不改变入接口，防火墙不受影响）\n'
+    printf '  [2] IFB 整形（排队不丢包，入接口变为 ifb0，防火墙 -i eth0 规则会失效）\n'
+    prompt_read '请选择 [1-2]，直接回车用 [2]：'
+    ans="$REPLY"
+    case "$ans" in
+        1) mode="police" ;;
+        *) mode="ifb" ;;
+    esac
+    if [ "$mode" = "ifb" ]; then
+        printf '%s[警告]%s IFB 模式：入方向流量将以 ifb0 进入系统，防火墙中带 %s-i eth0%s 的放行规则将失效（可能导致 SSH 断开）\n' \
+            "$RED" "$RST" "$BLD" "$RST"
+        printf '      若不确定，请先用 %sxiansu clear%s 恢复后检查 iptables 规则，或改选 [1] police 模式\n' "$BLD" "$RST"
+    fi
+
+    # --- IPv6 ---
+    ipv6="0"
+    if [ "$scope" = "list" ] && [ "$n" -le "$IPV6_MAX_PORTS" ]; then
+        prompt_read '是否同时对 IPv6 流量限速？[y/N]：'
+        ans="$REPLY"
+        case "$ans" in y|Y|yes|YES) ipv6="1" ;; esac
+    fi
+
+    # --- 确认 ---
+    printf '\n%s---- 即将应用的配置 ----%s\n' "$BLD" "$RST"
+    printf ' 网卡     : %s\n' "$nic"
+    printf ' 速率     : %s Mbps（下行 %s Mbps / 上行 %s Mbps）\n' \
+        "$(kbit_to_mbit "$rate")" "$(kbit_to_mbit "$rate")" "$(kbit_to_mbit "$rate")"
+    if [ "$scope" = "all" ]; then
+        printf ' 端口     : 全部端口\n'
+    else
+        printf ' 端口     : %s（%s 个端口，每个端口独立限速）\n' "$ports" "$n"
+    fi
+    printf ' 上行方式 : %s\n' "$( [ "$mode" = "ifb" ] && echo 'IFB 整形' || echo 'police 限速' )"
+    printf ' IPv6     : %s\n' "$( [ "$ipv6" = "1" ] && echo 是 || echo 否 )"
+    printf ' 开机自启 : 是（systemd: %s）\n' "$UNIT_NAME"
+    prompt_read '确认应用？[y/N]：'
+    ans="$REPLY"
+    case "$ans" in y|Y|yes|YES) ;; *) info "已取消"; return 0 ;; esac
+
+    old_root=$(tc qdisc show dev "$nic" 2>/dev/null | awk '/root/ {print $2; exit}')
+
+    # 备份原有 qdisc 策略（BBR 常用的 htb + class），取消限速时原样还原
+    if [ -n "$old_root" ]; then
+        save_orig_qdisc "$nic"
+        info "已备份原有 qdisc 策略（$old_root），取消限速时会原样恢复"
+    fi
+
+    apply_rules "$nic" "$rate" "$scope" "$ports" "$ipv6" "$mode" || die "限速应用失败"
+    # 保存内核里实际生效的模式（IFB 创建失败时会降级为 police）
+    local saved_mode="${EFFECTIVE_UPLINK:-$mode}"
+    [ "$saved_mode" != "$mode" ] &&
+        warn "配置已按实际生效的模式记录为：$saved_mode"
+    cfg_save "$nic" "$rate" "$scope" "$spec" "$ipv6" "1" "$old_root" "$saved_mode"
+    install_service
+    systemctl start "$UNIT_NAME" >/dev/null 2>&1 ||
+        warn "systemd 服务启动异常，但规则已生效（可稍后手动排查）"
+
+    ok "限速已生效"
+    show_status
+}
+
+do_clear() {
+    local nic old_root ans
+    nic=$(cfg_get NIC); [ -z "$nic" ] && nic=$(detect_nic)
+    old_root=$(cfg_get OLD_ROOT)
+    printf '\n%s---- 取消限速 ----%s\n' "$BLD" "$RST"
+    prompt_read "确认清除 ${nic} 上的全部限速规则？[y/N]："
+    ans="$REPLY"
+    case "$ans" in y|Y|yes|YES) ;; *) info "已取消"; return 0 ;; esac
+
+    clear_rules "$nic" "$old_root"
+    restore_orig_qdisc "$nic"
+    disable_service
+    cfg_save "$nic" "$(cfg_get RATE_KBIT)" "$(cfg_get SCOPE)" "$(cfg_get PORTS)" \
+             "$(cfg_get IPV6)" "0" "$old_root" "$(cfg_get UPLINK)"
+    ok "限速已取消，原有网络策略已恢复"
+    tc qdisc show dev "$nic" 2>/dev/null | head -n 3
+}
+
+#--------------------------------------------------------------- 菜单 --
+banner() {
+    cat <<EOF
+${BLD}==========================================================${RST}
+${BLD}   xiansu  ·  S-UI 服务器端口限速管理  v${VERSION}${RST}
+${BLD}==========================================================${RST}
+EOF
+}
+
+menu() {
+    local ch
+    while true; do
+        banner
+        show_status
+        printf '\n%s---------------- 操作菜单 ----------------%s\n' "$BLD" "$RST"
+        printf '  [1] 设置并应用限速\n'
+        printf '  [2] 查看限速状态\n'
+        printf '  [3] 取消限速（清理全部规则并恢复默认）\n'
+        printf '  [4] 开机自动恢复开关\n'
+        printf '  [0] 退出\n'
+        printf '请输入选项 [0-4]：'
+        if ! IFS= read -r ch; then echo; exit 0; fi
+        case "$ch" in
+            1) do_setup ;;
+            2) show_status ;;
+            3) do_clear ;;
+            4) toggle_autostart ;;
+            0) exit 0 ;;
+            *) warn "无效选项，请输入 0-4" ;;
+        esac
+    done
+}
+
+toggle_autostart() {
+    local st; st=$(service_enabled)
+    if [ "$st" = "enabled" ]; then
+        disable_service
+        ok "已关闭开机自动恢复"
+    else
+        if [ "$(cfg_get ENABLED)" != "1" ]; then
+            warn "尚未设置限速，请先执行 [1] 设置并应用限速"
+            return 0
+        fi
+        install_service
+        ok "已开启开机自动恢复（%s）" "$UNIT_NAME"
+    fi
+}
+
+#--------------------------------------------------------------- 命令行 --
+cmd_apply() {
+    check_deps
+    local nic rate scope ports ipv6 enabled mode
+    nic=$(cfg_get NIC); rate=$(cfg_get RATE_KBIT); scope=$(cfg_get SCOPE)
+    ports=$(cfg_get PORTS); ipv6=$(cfg_get IPV6); enabled=$(cfg_get ENABLED)
+    mode=$(cfg_get UPLINK); [ -z "$mode" ] && mode="police"
+    [ "$enabled" != "1" ] && { log "限速未启用，跳过"; exit 0; }
+    [ -z "$nic" ] && nic=$(detect_nic)
+    [ -z "$rate" ] && { log "配置不完整，跳过"; exit 0; }
+    wait_for_nic "$nic" || { log "网卡 $nic 未就绪，跳过"; exit 0; }
+    local plist; plist=$(expand_ports "$ports")
+    apply_rules "$nic" "$rate" "$scope" "$plist" "$ipv6" "$mode" >/dev/null 2>&1 ||
+        { log "开机自动恢复限速失败"; exit 1; }
+    log "开机自动恢复限速成功: $nic $(kbit_to_mbit "$rate")Mbps $scope $mode"
+}
+
+cmd_clear() {
+    local nic old_root quiet=0 svc=0 a
+    for a in "$@"; do
+        [ "$a" = "--quiet" ] && quiet=1
+        [ "$a" = "--service" ] && svc=1
+    done
+    nic=$(cfg_get NIC); [ -z "$nic" ] && nic=$(detect_nic)
+    old_root=$(cfg_get OLD_ROOT)
+    clear_rules "$nic" "$old_root"
+    restore_orig_qdisc "$nic"
+    # --service 模式（systemd stop 调用）只清规则，不改配置与自启状态
+    if [ "$svc" = "0" ]; then
+        cfg_save "$nic" "$(cfg_get RATE_KBIT)" "$(cfg_get SCOPE)" "$(cfg_get PORTS)" \
+                 "$(cfg_get IPV6)" "0" "$old_root" "$(cfg_get UPLINK)"
+        disable_service
+        [ "$quiet" = "1" ] || ok "限速已取消"
+    fi
+    log "限速规则已清理"
+}
+
+cmd_dry_run() {
+    local nic rate scope ports ipv6 mode
+    nic=$(cfg_get NIC); rate=$(cfg_get RATE_KBIT); scope=$(cfg_get SCOPE)
+    ports=$(cfg_get PORTS); ipv6=$(cfg_get IPV6); mode=$(cfg_get UPLINK)
+    [ -z "$nic" ] && nic=$(detect_nic)
+    [ -z "$rate" ] && die "尚未配置限速，请先执行 xiansu 并选择 [1] 设置"
+    [ -z "$mode" ] && mode="police"
+    local plan root other mgmt plist n
+    plist=$(expand_ports "$ports")
+    n=$(printf '%s' "$plist" | wc -w | tr -d ' ')
+    plan=$(plan_rates "$nic" "$rate" "$scope" "$n")
+    read -r root other mgmt <<<"$plan"
+    gen_downlink "$nic" "$rate" "$scope" "$plist" "$ipv6" "$root" "$other" "$mgmt"
+    if [ "$mode" = "ifb" ]; then
+        gen_uplink_ifb "$nic" "$rate" "$scope" "$plist" "$ipv6" "$root" "$other" "$mgmt"
+    else
+        gen_uplink_police "$nic" "$rate" "$scope" "$plist" "$ipv6"
+    fi
+}
+
+# 环境自检：只读，不修改网卡
+cmd_test() {
+    local nic rate scope ports ipv6 mode plan root other mgmt plist n
+    nic=$(cfg_get NIC); [ -z "$nic" ] && nic=$(detect_nic)
+    rate=$(cfg_get RATE_KBIT); scope=$(cfg_get SCOPE)
+    ports=$(cfg_get PORTS); ipv6=$(cfg_get IPV6); mode=$(cfg_get UPLINK)
+    [ -z "$mode" ] && mode="police"
+    [ -z "$rate" ] && die "尚未配置限速，请先执行 xiansu 并选择 [1] 设置"
+
+    printf '%s========== 环境自检 ==========%s\n' "$BLD" "$RST"
+    printf ' tc 版本    : %s\n' "$(tc -V 2>&1 | head -n1)"
+    printf ' 检测到网卡 : %s\n' "$nic"
+    if ip link show "$nic" >/dev/null 2>&1; then
+        printf ' 网卡状态   : 存在\n'
+        printf ' 链路速率   : %s Mbps\n' "$(kbit_to_mbit "$(link_speed_kbit "$nic")")"
+    else
+        printf ' 网卡状态   : %s不存在%s\n' "$RED" "$RST"
+    fi
+    printf ' ifb 模块   : %s\n' "$(lsmod 2>/dev/null | grep -q '^ifb ' && echo 已加载 || echo 未加载)"
+    printf ' 当前 qdisc : %s\n' "$(tc qdisc show dev "$nic" 2>/dev/null | head -n1 || echo '(无)')"
+
+    plist=$(expand_ports "$ports")
+    n=$(printf '%s' "$plist" | wc -w | tr -d ' ')
+    plan=$(plan_rates "$nic" "$rate" "$scope" "$n")
+    read -r root other mgmt <<<"$plan"
+    printf ' 父类速率   : %s Mbps\n' "$(kbit_to_mbit "$root")"
+    printf ' 端口类保底 : %s Mbps\n' "$(kbit_to_mbit "$rate")"
+
+    printf '\n%s---- 实际会下发的规则（逐条）----%s\n' "$BLD" "$RST"
+    {
+        gen_downlink "$nic" "$rate" "$scope" "$plist" "$ipv6" "$root" "$other" "$mgmt"
+        echo "qdisc add dev $nic handle ffff: ingress"
+        if [ "$mode" = "ifb" ]; then
+            gen_uplink_ifb "$nic" "$rate" "$scope" "$plist" "$ipv6" "$root" "$other" "$mgmt"
+        else
+            gen_uplink_police "$nic" "$rate" "$scope" "$plist" "$ipv6"
+        fi
+    } | nl -ba
+    printf '\n%s提示：可用下面命令逐条试跑定位不兼容的语法%s\n' "$YEL" "$RST"
+    printf '  tc -b /tmp/xiansu-failed.rules\n'
+}
+
+usage() {
+    cat <<EOF
+用法：
+  xiansu              进入中文交互菜单
+  xiansu apply        按已保存配置静默应用限速（systemd 开机调用）
+  xiansu clear        取消限速
+  xiansu status       查看当前限速状态
+  xiansu test         环境自检 + 列出将要下发的规则（只读，不改网卡）
+  xiansu raw          查看内核里完整的 tc 原始输出（排障用）
+  xiansu install-service    仅安装开机自恢复服务（不改动当前限速状态）
+  xiansu uninstall-service  移除开机自恢复服务
+  xiansu dry-run      预览将要下发的 tc 规则（不实际生效）
+  xiansu version      显示版本
+
+配置文件：$CONF_FILE
+日志文件：$LOG_FILE
+EOF
+}
+
+#----------------------------------------------------------------- 入口 --
+main() {
+    require_root "$@"
+    check_deps
+    mkdir -p "$CONF_DIR" 2>/dev/null || true
+    local cmd="${1:-menu}"
+    case "$cmd" in
+        menu)    menu ;;
+        apply)   cmd_apply ;;
+        clear)   cmd_clear "$@" ;;
+        status)  show_status ;;
+        test)    cmd_test ;;
+        raw)     cmd_raw ;;
+        dry-run) cmd_dry_run ;;
+        install-service)   cmd_install_service ;;
+        uninstall-service) cmd_uninstall_service ;;
+        version) echo "xiansu $VERSION" ;;
+        -h|--help|help) usage ;;
+        *) usage; exit 1 ;;
+    esac
+}
+
+main "$@"
