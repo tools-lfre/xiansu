@@ -1051,7 +1051,6 @@ do_setup() {
         warn "systemd 服务启动异常，但规则已生效（可稍后手动排查）"
 
     ok "限速已生效"
-    show_status
 }
 
 do_clear() {
