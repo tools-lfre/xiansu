@@ -1,4 +1,4 @@
-# xiansu · S-UI 服务器限速管理脚本
+# xiansu · 服务器限速管理脚本
 
 Linux 内核级（tc / HTB）端口限速工具，中文交互菜单，专为 S-UI 等代理面板服务器设计。
 限速规则完全由内核调度，不依赖面板版本，改完立即生效，重启后自动恢复。
@@ -154,6 +154,3 @@ journalctl -u xiansu-limit.service -n 50   # 服务日志
 cat /tmp/xiansu-apply.log                  # 最近一次规则下发日志
 ```
 
-## 相关项目
-
-- [tools-lfre/s-ui](https://github.com/tools-lfre/s-ui) —— S-UI 自托管安装脚本
